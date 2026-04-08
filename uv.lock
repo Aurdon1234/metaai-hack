@@ -476,7 +476,7 @@ wheels = [
 ]
 
 [[package]]
-name = "crispr-env"
+name = "protein-binding-env"
 version = "1.0.0"
 source = { editable = "." }
 dependencies = [

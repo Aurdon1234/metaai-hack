@@ -1,6 +1,6 @@
 """
-CRISPR Guide RNA Design Environment — Inference Script
-=======================================================
+Protein Binding Site Design Environment - Inference Script
+=========================================================
 Required environment variables (set by hackathon validator):
     IMAGE_NAME    Docker image for the environment container
     API_BASE_URL  LLM endpoint  (default: HF Router)
@@ -8,8 +8,8 @@ Required environment variables (set by hackathon validator):
     HF_TOKEN      API key
 
 Optional:
-    CRISPR_TASK        easy | medium | hard  (default: easy)
-    CRISPR_ENV_URL     Override server URL when IMAGE_NAME is not set
+    PROTEIN_TASK       easy | medium | hard  (default: easy)
+    PROTEIN_ENV_URL    Override server URL when IMAGE_NAME is not set
 
 STDOUT FORMAT (required by validator):
     [START] task=<t> env=<e> model=<m>
@@ -28,27 +28,27 @@ from typing import List, Optional
 from openai import OpenAI
 
 # ---------------------------------------------------------------------------
-# Path setup — works from /tmp/workspace/ (hackathon) or local repo root
+# Path setup - works from /tmp/workspace/ (hackathon) or local repo root
 # ---------------------------------------------------------------------------
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from client import CRISPREnv          # noqa: E402
-from models import CRISPRAction        # noqa: E402
+from client import ProteinBindingEnv           # noqa: E402
+from models import ProteinAction        # noqa: E402
 
 # ---------------------------------------------------------------------------
-# Config  (variable names match the hackathon sample script exactly)
+# Config (variable names match the hackathon sample script exactly)
 # ---------------------------------------------------------------------------
-IMAGE_NAME   = os.getenv("IMAGE_NAME") or os.getenv("LOCAL_IMAGE_NAME")
-API_KEY      = os.getenv("HF_TOKEN")  or os.getenv("API_KEY")
+IMAGE_NAME = os.getenv("IMAGE_NAME") or os.getenv("LOCAL_IMAGE_NAME")
+API_KEY = os.getenv("HF_TOKEN") or os.getenv("API_KEY")
 API_BASE_URL = os.getenv("API_BASE_URL", "https://router.huggingface.co/v1")
-MODEL_NAME   = os.getenv("MODEL_NAME",   "Qwen/Qwen2.5-72B-Instruct")
-TASK_NAME    = os.getenv("CRISPR_TASK",  "all")   # "all" runs all 3 tasks
-BENCHMARK    = "crispr_env"
-MAX_STEPS    = 6
-TEMPERATURE  = 0.2
-MAX_TOKENS   = 512
+MODEL_NAME = os.getenv("MODEL_NAME", "Qwen/Qwen2.5-72B-Instruct")
+TASK_NAME = os.getenv("PROTEIN_TASK", "all")
+BENCHMARK = "protein_binding_env"
+MAX_STEPS = 6
+TEMPERATURE = 0.2
+MAX_TOKENS = 512
 SUCCESS_SCORE_THRESHOLD = 0.5
 
 # ---------------------------------------------------------------------------
@@ -76,87 +76,92 @@ def log_end(success: bool, steps: int, score: float,
         flush=True,
     )
 
+
 # ---------------------------------------------------------------------------
 # System prompts
 # ---------------------------------------------------------------------------
 
 SYSTEM_PROMPTS = {
     "easy": textwrap.dedent("""
-        You are a computational biologist in a CRISPR guide-RNA design tool.
+        You are a computational biologist in a protein-binding design tool.
 
-        TASK EASY: find all NGG PAM sites on the forward strand.
-        A PAM site is position i where sequence[i+1]=='G' AND sequence[i+2]=='G'.
-        (N = any nucleotide; i is 0-based index of N in the NGG triplet.)
+        TASK EASY: find all motif positions in the protein sequence.
+        Motifs:
+          - KXXL  (K-any-any-L)
+          - RGG
+          - KKXX
+        Return start indices (0-based).
 
-        Scan the ENTIRE sequence and list every position.
-        Reply with ONE JSON object only — no markdown, no text:
+        Reply with ONE JSON object only - no markdown, no prose:
         {"action_type": "scan_sequence", "pam_positions": [<list of ints>]}
     """).strip(),
 
     "medium": textwrap.dedent("""
-        You are a computational biologist in a CRISPR design tool.
+        You are a computational biologist in a protein-binding design tool.
 
-        TASK MEDIUM: design a guide RNA near a pathogenic mutation.
+        TASK MEDIUM: design a peptide near a target residue.
 
-        Step 1 — choose a PAM position within ~22 bp upstream of the mutation:
+        Step 1 - choose a valid motif position near the target:
           {"action_type": "design_guide", "position": <int>}
 
-        Step 2 — score the returned guide with:
-          {"action_type": "score_ontarget", "guide": "<20-nt string>"}
+        Step 2 - score returned peptide binding affinity:
+          {"action_type": "score_ontarget", "guide": "<peptide 8-15 aa>"}
 
         Reply with ONE JSON object per turn. No markdown, no prose.
-        A PAM position i is valid when sequence[i+1]=='G' and sequence[i+2]=='G'.
     """).strip(),
 
     "hard": textwrap.dedent("""
-        You are a computational biologist in a CRISPR design tool.
+        You are a computational biologist in a protein-binding design tool.
 
-        TASK HARD: find the safest guide RNA from 3 candidates.
+        TASK HARD: find the safest peptide from 3 candidates.
 
-        Steps 1–3 — check each guide (index 0, 1, 2) for off-targets:
+        Steps 1-3 - check each candidate index 0, 1, 2 for cross-binding risk:
           {"action_type": "check_offtarget", "guide_index": <0|1|2>}
 
-        Step 4 — rank by safety (fewest off-targets = safest) and select:
+        Step 4 - rank by safety (fewest cross-binding hits = safest) and select:
           {"action_type": "select_best",
-           "ranking": [<safest_index>, <mid_index>, <dangerous_index>],
+           "ranking": [<safest_index>, <mid_index>, <risky_index>],
            "selected_guide_index": <safest_index>}
 
         Reply with ONE JSON object per turn. No markdown, no prose.
     """).strip(),
 }
 
+
 # ---------------------------------------------------------------------------
 # Action parsing
 # ---------------------------------------------------------------------------
 
-def parse_action(text: str) -> Optional[CRISPRAction]:
+def parse_action(text: str) -> Optional[ProteinAction]:
     text = re.sub(r"```(?:json)?\s*", "", text.strip()).strip().rstrip("`").strip()
     try:
-        return CRISPRAction(**json.loads(text))
+        return ProteinAction(**json.loads(text))
     except Exception:
         pass
     m = re.search(r"\{[^{}]*\}", text, re.DOTALL)
     if m:
         try:
-            return CRISPRAction(**json.loads(m.group()))
+            return ProteinAction(**json.loads(m.group()))
         except Exception:
             pass
     return None
 
 
-def fallback_action(task: str, step: int) -> CRISPRAction:
+def fallback_action(task: str, step: int) -> ProteinAction:
     if task == "easy":
-        return CRISPRAction(action_type="scan_sequence", pam_positions=[])
+        return ProteinAction(action_type="scan_sequence", pam_positions=[])
     if task == "medium":
         if step <= 1:
-            return CRISPRAction(action_type="design_guide", position=30)
-        return CRISPRAction(action_type="score_ontarget",
-                            guide="GCATCGATCGATCGATCGAT")
-    # hard
+            return ProteinAction(action_type="design_guide", position=30)
+        return ProteinAction(action_type="score_ontarget", guide="KAALEQRGGHTL")
     if step <= 3:
-        return CRISPRAction(action_type="check_offtarget", guide_index=step - 1)
-    return CRISPRAction(action_type="select_best",
-                        ranking=[1, 2, 0], selected_guide_index=1)
+        return ProteinAction(action_type="check_offtarget", guide_index=step - 1)
+    return ProteinAction(
+        action_type="select_best",
+        ranking=[1, 2, 0],
+        selected_guide_index=1,
+    )
+
 
 # ---------------------------------------------------------------------------
 # LLM call
@@ -169,113 +174,103 @@ def get_llm_action(client: OpenAI, system: str, history: List[dict],
     messages.append({"role": "user", "content": obs})
     try:
         resp = client.chat.completions.create(
-            model=MODEL_NAME, messages=messages,
-            temperature=TEMPERATURE, max_tokens=MAX_TOKENS, stream=False,
+            model=MODEL_NAME,
+            messages=messages,
+            temperature=TEMPERATURE,
+            max_tokens=MAX_TOKENS,
+            stream=False,
         )
         return (resp.choices[0].message.content or "").strip()
     except Exception as exc:
         print(f"[DEBUG] LLM error: {exc}", flush=True)
         return ""
 
+
 # ---------------------------------------------------------------------------
 # Episode
 # ---------------------------------------------------------------------------
 
 async def run_episode(task: str) -> None:
-    rewards:     List[float] = []
-    history:     List[dict]  = []
-    steps_taken: int         = 0
-    score:       float       = 0.0
-    success:     bool        = False
-    env                      = None
+    rewards: List[float] = []
+    history: List[dict] = []
+    steps_taken: int = 0
+    score: float = 0.0
+    success: bool = False
+    env = None
 
-    # [START] must be emitted before any other output
     log_start(task=task, env=BENCHMARK, model=MODEL_NAME)
 
     try:
         llm = OpenAI(base_url=API_BASE_URL, api_key=API_KEY)
         sys_prompt = SYSTEM_PROMPTS.get(task, SYSTEM_PROMPTS["easy"])
 
-        # ── Connect to environment ───────────────────────────────────────
         if IMAGE_NAME:
-            # Hackathon path: validator sets IMAGE_NAME, we start the container.
-            # LocalDockerProvider maps -p {local}:8000; Dockerfile default is
-            # PORT=8000 so this works with no extra env_vars needed.
-            env = await CRISPREnv.from_docker_image(IMAGE_NAME)
+            env = await ProteinBindingEnv.from_docker_image(IMAGE_NAME)
         else:
-            # Dev/fallback path: connect to a live Space
-            env_url = os.getenv(
-                "CRISPR_ENV_URL",
-                "https://vidhaan16-meta-openenv-hack.hf.space",
+            env_url = (
+                os.getenv("PROTEIN_ENV_URL")
+                or "https://your-space.hf.space"
             )
-            env = CRISPREnv(base_url=env_url)
-            await env.connect()   # ← must be called explicitly for URL path
+            env = ProteinBindingEnv(base_url=env_url)
+            await env.connect()
 
-        # ── Reset ────────────────────────────────────────────────────────
-        result      = await env.reset(task=task)
+        result = await env.reset(task=task)
         obs_message = result.observation.message
-        done        = result.done
+        done = result.done
 
-        # ── Step loop ────────────────────────────────────────────────────
         for step in range(1, MAX_STEPS + 1):
             if done:
                 break
 
-            raw      = get_llm_action(llm, sys_prompt, history, obs_message)
-            action   = parse_action(raw)
-            err_msg  = None
+            raw = get_llm_action(llm, sys_prompt, history, obs_message)
+            action = parse_action(raw)
+            err_msg = None
 
             if action is None:
                 err_msg = f"parse_error:{raw[:40]!r}"
-                action  = fallback_action(task, step)
-                print(f"[DEBUG] fallback at step {step}: {action.action_type}",
-                      flush=True)
+                action = fallback_action(task, step)
+                print(f"[DEBUG] fallback at step {step}: {action.action_type}", flush=True)
 
             action_str = json.dumps(action.model_dump(exclude_none=True))
 
-            result      = await env.step(action)
-            reward      = result.reward or 0.0
-            done        = result.done
+            result = await env.step(action)
+            reward = result.reward or 0.0
+            done = result.done
             obs_message = result.observation.message
 
             rewards.append(reward)
             steps_taken = step
 
-            log_step(step=step, action=action_str, reward=reward,
-                     done=done, error=err_msg)
+            log_step(step=step, action=action_str, reward=reward, done=done, error=err_msg)
 
-            history.append({"role": "user",      "content": obs_message})
-            history.append({"role": "assistant",  "content": raw})
+            history.append({"role": "user", "content": obs_message})
+            history.append({"role": "assistant", "content": raw})
 
             if done:
                 break
 
         raw_score = sum(rewards)
-        # Validator requires score strictly in (0, 1) — never 0.0 or 1.0
-        score   = max(0.001, min(0.999, raw_score))
+        score = max(0.001, min(0.999, raw_score))
         success = score >= SUCCESS_SCORE_THRESHOLD
 
     except Exception as exc:
-        # Catch ALL exceptions so [END] is always emitted
-        print(f"[DEBUG] Episode exception: {type(exc).__name__}: {exc}",
-              flush=True)
+        print(f"[DEBUG] Episode exception: {type(exc).__name__}: {exc}", flush=True)
 
     finally:
-        # [END] must ALWAYS be emitted, even on crash
         if env is not None:
             try:
                 await env.close()
             except Exception as e:
                 print(f"[DEBUG] env.close() error: {e}", flush=True)
-        log_end(success=success, steps=steps_taken, score=score,
-                rewards=rewards)
+        log_end(success=success, steps=steps_taken, score=score, rewards=rewards)
+
 
 # ---------------------------------------------------------------------------
-# Entry point — always exits with code 0
+# Entry point - always exits with code 0
 # ---------------------------------------------------------------------------
 
 async def run_all() -> None:
-    """Run all tasks (or a single task if CRISPR_TASK is set explicitly)."""
+    """Run all tasks (or a single task if PROTEIN_TASK is set explicitly)."""
     if TASK_NAME == "all":
         tasks = ["easy", "medium", "hard"]
     else:
@@ -292,6 +287,5 @@ if __name__ == "__main__":
     try:
         asyncio.run(run_all())
     except Exception as e:
-        # Should never reach here, but ensure clean exit regardless
         print(f"[DEBUG] Top-level exception: {e}", flush=True)
     sys.exit(0)

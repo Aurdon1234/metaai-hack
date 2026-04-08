@@ -1,16 +1,9 @@
 """
-CRISPR Guide RNA Design Environment — Server Logic
-===================================================
-Implements the three tasks described in the hackathon problem statement.
-All scoring is fully deterministic — no LLM-as-judge needed.
+Protein Binding Site Design Environment - Server Logic.
 
-Biology primer (brief)
------------------------
-CRISPR-Cas9 cuts DNA at a site defined by:
-  1. A ~20-nucleotide guide RNA (gRNA) complementary to the target.
-  2. A PAM sequence (NGG on the non-template strand) immediately 3' of the
-     cut site.
-Finding valid cut sites = finding all NGG motifs in the sequence.
+Implements the same three-step agent workflow as the CRISPR benchmark, with
+protein motifs, peptide design, binding-affinity scoring, and cross-binding
+risk assessment.
 """
 
 import random
@@ -20,11 +13,11 @@ from typing import Any, Dict, List, Optional
 from openenv.core.env_server import Environment
 from openenv.core.rubrics import Rubric
 
-from models import CRISPRAction, CRISPRObservation, CRISPRState
+from models import ProteinAction, ProteinObservation, ProteinState
 
 
 # ============================================================================
-# Rubric / grader — required by the hackathon Phase 2 validator
+# Rubric / grader
 # ============================================================================
 
 def _clamp(value: float) -> float:
@@ -32,196 +25,169 @@ def _clamp(value: float) -> float:
     return max(0.001, min(0.999, float(value)))
 
 
-class CRISPRGrader(Rubric):
+class ProteinGrader(Rubric):
     """
-    Grader for all three CRISPR tasks.
+    Grader for all three tasks.
 
-    The environment already computes the reward inside each step() call and
-    stores it as observation.reward.  This rubric reads that value and clamps
-    it to the open interval (0, 1) so the hackathon validator is satisfied.
+    The environment computes the reward inside each step() call and stores it
+    as observation.reward. This rubric reads that value and clamps it to the
+    open interval (0, 1).
     """
 
     def forward(self, action: Any, observation: Any) -> float:
         reward = getattr(observation, "reward", None)
         if reward is None:
-            return 0.5          # neutral mid-point for no-reward steps
+            return 0.5
         return _clamp(float(reward))
 
 
 # ============================================================================
-# Synthetic biology data
+# Synthetic protein data
 # ============================================================================
 
-# --- Easy task ---------------------------------------------------------------
-# 90-bp synthetic sequence with several NGG PAM sites embedded at known
-# positions.  The true PAM sites are computed at module load time by
-# find_pam_sites(), so they are always consistent with the algorithm.
+MOTIF_PATTERNS = ("KXXL", "RGG", "KKXX")
+
+# Easy sequence with multiple deterministic motif hits.
 EASY_SEQUENCE = (
-    "ATCGATCGGCAATCGATCGATCGGCATCGATCGGCATCGATCGATCGGCATCGATCGATCGG"
-    "CATCGATCGATCGG"
+    "MSTNPKAALVTRGGQDLKKQVMNPTKDRLAVRGGHTPKKAALEMNKTVLQRGGAPLKQDLKKTIMNQ"
 )
 
-# --- Medium task -------------------------------------------------------------
-# 80-bp synthetic sequence representing a gene region with a pathogenic
-# point mutation (C→T at position 38, creating a premature stop codon in
-# this synthetic scenario).  The closest upstream PAM for a repair guide
-# is at position 30 (NGG at 30-32).
+# Medium sequence with motif sites near a target residue.
 MEDIUM_SEQUENCE = (
-    "GCATCGATCGATCGATCGATCGATCGATCGATCGG"   # 35 bp  (PAM at 32: seq[32:35]="GGC" → N=G at 32)
-    "CAT"                                    # mutation site (C at 38 → pathogenic)
-    "CGATCGATCGATCGGCATCGATCGATCGG"          # 29 bp trailing
+    "MVLSPADKTNVKAALEQRGGHTLKKQVMNPKAALDERVKLTGDRGGQALKKTTMNPQLIVRDKAL"
 )
-MUTATION_POSITION = 38   # pathogenic C→T change
+TARGET_POSITION = 38
 
-# --- Hard task ---------------------------------------------------------------
-# Three candidate guides with deliberately different off-target profiles.
-# Guide 0 is DANGEROUS (many off-targets), Guide 1 is SAFEST (fewest),
-# Guide 2 is MODERATE.
+# Hard task peptide candidates with controlled cross-binding profile.
 CANDIDATE_GUIDES = [
-    "ATCGATCGATCGATCGATCG",   # Guide 0 – HIGH off-targets
-    "GCTAGCTAGCTAGCTAGCTA",   # Guide 1 – SAFEST (true best)
-    "TTCGATCGATCGATCGATCG",   # Guide 2 – MODERATE off-targets
+    "KAALEDRGGH",  # high cross-binding
+    "RGGHTPKKAA",  # safest
+    "LVQDKKTTMN",  # moderate
 ]
 
-# 500-bp genome excerpt with controlled off-target sites embedded.
-# Constructed deterministically with random seed 42.
-_GENOME_SEED = 42
+_PROTEIN_SEED = 42
 
 
-def _build_genome_excerpt() -> str:
+def _build_protein_excerpt() -> str:
     """
-    Build a reproducible 500-bp genome excerpt where:
-      • Guide 0 has 6 off-target sites (≤3 mismatches, seed ≤1 mismatch).
-      • Guide 1 has 1 off-target site (3 mismatches — borderline, seed OK).
-      • Guide 2 has 3 off-target sites.
+    Build a reproducible 500-aa context where candidate peptide similarities are
+    intentionally imbalanced.
     """
-    rng = random.Random(_GENOME_SEED)
-    bases = "ACGT"
-    genome = list(rng.choices(bases, k=500))
+    rng = random.Random(_PROTEIN_SEED)
+    residues = "ACDEFGHIKLMNPQRSTVWY"
+    protein = list(rng.choices(residues, k=500))
 
-    def embed(guide: str, positions: List[int], n_mismatches: int) -> None:
+    def embed(peptide: str, positions: List[int], n_mismatches: int) -> None:
         for pos in positions:
-            variant = list(guide)
-            # Introduce n_mismatches at non-seed positions (first 8 nt)
-            mm_done = 0
-            for idx in range(8):
-                if mm_done >= n_mismatches:
-                    break
+            variant = list(peptide)
+            # Introduce mismatches in the first four positions only.
+            for idx in range(min(n_mismatches, len(variant), 4)):
                 orig = variant[idx]
-                replacement = rng.choice([b for b in bases if b != orig])
+                replacement = rng.choice([aa for aa in residues if aa != orig])
                 variant[idx] = replacement
-                mm_done += 1
-            for k, nt in enumerate(variant):
-                if pos + k < len(genome):
-                    genome[pos + k] = nt
+            for k, aa in enumerate(variant):
+                if pos + k < len(protein):
+                    protein[pos + k] = aa
 
-    # Guide 0 – 6 sites with 0-2 mismatches
+    # Candidate 0: many near-matches (higher risk).
     embed(CANDIDATE_GUIDES[0], [10, 55, 110, 170, 230, 300], 1)
-    # One exact match for Guide 0 at position 10 (0 mismatches)
-    for k, nt in enumerate(CANDIDATE_GUIDES[0]):
-        genome[10 + k] = nt
+    for k, aa in enumerate(CANDIDATE_GUIDES[0]):
+        protein[10 + k] = aa
 
-    # Guide 1 – 1 site with 3 mismatches (seed still OK)
-    embed(CANDIDATE_GUIDES[1], [360], 3)
+    # Candidate 1: one near-match (safest).
+    embed(CANDIDATE_GUIDES[1], [360], 2)
 
-    # Guide 2 – 3 sites with 1-2 mismatches
+    # Candidate 2: moderate number of near-matches.
     embed(CANDIDATE_GUIDES[2], [390, 430, 465], 1)
 
-    return "".join(genome[:500])
+    return "".join(protein[:500])
 
 
-GENOME_EXCERPT = _build_genome_excerpt()
+GENOME_EXCERPT = _build_protein_excerpt()
 
 
 # ============================================================================
-# Pure biology helper functions
+# Helper functions (signatures preserved)
 # ============================================================================
+
+def _match_pattern(window: str, pattern: str) -> bool:
+    if len(window) != len(pattern):
+        return False
+    for aa, pat in zip(window, pattern):
+        if pat != "X" and aa != pat:
+            return False
+    return True
+
 
 def find_pam_sites(sequence: str) -> List[int]:
     """
-    Return positions of all NGG PAM sites on the forward strand.
+    Return positions of motif matches in the protein sequence.
 
-    Position i is a PAM site when sequence[i+1]=='G' and sequence[i+2]=='G'
-    (i.e., the NGG triplet starts at i, where N = sequence[i]).
-
-    Also scans the reverse-complement strand by looking for CCN (= NGG on
-    the minus strand) on the forward representation.
+    Signature intentionally preserved for API compatibility.
     """
     seq = sequence.upper()
     sites: List[int] = []
 
-    # Forward strand: NGG
-    for i in range(len(seq) - 2):
-        if seq[i + 1] == "G" and seq[i + 2] == "G":
-            sites.append(i)
-
-    # Reverse-complement strand: CCN on forward = NGG on minus strand
-    for i in range(len(seq) - 2):
-        if seq[i] == "C" and seq[i + 1] == "C":
-            sites.append(-(i + 2))   # negative index convention for minus strand
+    for i in range(len(seq)):
+        for pattern in MOTIF_PATTERNS:
+            plen = len(pattern)
+            if i + plen <= len(seq) and _match_pattern(seq[i : i + plen], pattern):
+                sites.append(i)
+                break
 
     return sorted(set(sites))
 
 
 def extract_guide(sequence: str, pam_position: int) -> Optional[str]:
     """
-    Extract the 20-nt protospacer immediately upstream of the PAM at
-    pam_position on the forward strand.  Returns None if the position
-    is out of range.
+    Extract a peptide near motif position.
+
+    Signature intentionally preserved; returns an 8-15 aa peptide.
     """
     seq = sequence.upper()
-    start = pam_position - 20
-    if start < 0 or pam_position + 2 >= len(seq):
+    if not seq:
         return None
-    return seq[start:pam_position]
+
+    peptide_len = 12
+    if len(seq) < 8:
+        return None
+
+    start = max(0, pam_position - 4)
+    end = start + peptide_len
+    if end > len(seq):
+        end = len(seq)
+        start = max(0, end - peptide_len)
+
+    peptide = seq[start:end]
+    if 8 <= len(peptide) <= 15:
+        return peptide
+    return None
 
 
 def compute_efficiency_score(guide: str) -> float:
     """
-    Simplified on-target efficiency score inspired by Doench Rule Set 2
-    (Doench et al., Nature Biotechnology 2016).
+    Deterministic binding-affinity heuristic.
 
-    Factors considered:
-      • GC content  (ideal 40–70 %)
-      • Poly-nucleotide stretches (≥4 same nt → penalty)
-      • Seed-region T content (positions 15–20, adjacent to PAM)
-      • Terminal nucleotide preferences
-
-    Returns a float in [0.0, 1.0].
+    Signature intentionally preserved; returns score in [0, 1].
     """
-    if len(guide) != 20:
-        return 0.0
-    guide = guide.upper()
-    if not all(c in "ACGT" for c in guide):
+    peptide = (guide or "").upper().strip()
+    if not (8 <= len(peptide) <= 15):
         return 0.0
 
-    score = 0.5  # base
+    valid_residues = set("ACDEFGHIKLMNPQRSTVWY")
+    if any(aa not in valid_residues for aa in peptide):
+        return 0.0
 
-    # GC content
-    gc = (guide.count("G") + guide.count("C")) / 20.0
-    if 0.40 <= gc <= 0.70:
-        score += 0.20
-    elif gc < 0.20 or gc > 0.90:
-        score -= 0.30
-    else:
-        score += 0.10 * (1 - abs(gc - 0.55) / 0.35)
+    score = 0.0
 
-    # Poly-nucleotide penalty
-    for nt in "ACGT":
-        if nt * 4 in guide:
-            score -= 0.15
+    if any(aa in "LIVF" for aa in peptide):
+        score += 0.3
 
-    # Seed region (positions 15–19, 0-indexed): penalise T
-    t_in_seed = guide[15:20].count("T")
-    score -= t_in_seed * 0.02
+    if any(aa in "KRDE" for aa in peptide):
+        score += 0.3
 
-    # Preferred terminal nucleotide: G at position 20 (index 19)
-    if guide[19] == "G":
-        score += 0.05
-
-    # 5' end: prefer purine (A/G) at position 1
-    if guide[0] in "AG":
-        score += 0.03
+    diversity = len(set(peptide)) / len(peptide)
+    score += 0.4 * diversity
 
     return round(max(0.0, min(1.0, score)), 4)
 
@@ -233,32 +199,30 @@ def find_offtargets(
     max_seed_mismatches: int = 1,
 ) -> List[Dict[str, Any]]:
     """
-    Slide a window of len(guide) across the genome and record every window
-    where:
-      • Total mismatches ≤ max_mismatches
-      • Seed-region mismatches (last 12 nt of guide, adjacent to PAM) ≤ 1
+    Sliding-window similarity scan for cross-binding risk.
 
-    Returns a list of hit dicts: {position, mismatches, seed_mismatches, sequence}.
+    Signature intentionally preserved; counts windows with <=2 mismatches.
     """
-    guide = guide.upper()
-    genome = genome.upper()
-    n = len(guide)
+    del max_seed_mismatches  # retained only for signature compatibility
+
+    peptide = (guide or "").upper().strip()
+    context = (genome or "").upper().strip()
+    n = len(peptide)
+    if n == 0 or len(context) < n:
+        return []
+
+    threshold = min(max_mismatches, 2)
     hits: List[Dict[str, Any]] = []
 
-    for i in range(len(genome) - n + 1):
-        window = genome[i : i + n]
-        if not all(c in "ACGT" for c in window):
-            continue
-        total_mm = sum(1 for a, b in zip(guide, window) if a != b)
-        seed_mm = sum(
-            1 for a, b in zip(guide[-12:], window[-12:]) if a != b
-        )
-        if total_mm <= max_mismatches and seed_mm <= max_seed_mismatches:
+    for i in range(len(context) - n + 1):
+        window = context[i : i + n]
+        mismatches = sum(1 for a, b in zip(peptide, window) if a != b)
+        if mismatches <= threshold:
             hits.append(
                 {
                     "position": i,
-                    "mismatches": total_mm,
-                    "seed_mismatches": seed_mm,
+                    "mismatches": mismatches,
+                    "seed_mismatches": 0,
                     "sequence": window,
                 }
             )
@@ -267,33 +231,23 @@ def find_offtargets(
 
 
 # ============================================================================
-# Pre-compute ground-truth values
+# Pre-computed ground truth
 # ============================================================================
 
-_TRUE_PAM_SITES_EASY: List[int] = [
-    s for s in find_pam_sites(EASY_SEQUENCE) if s >= 0
-]  # forward-strand only for easy task
+_TRUE_PAM_SITES_EASY: List[int] = find_pam_sites(EASY_SEQUENCE)
+_TRUE_PAM_SITES_MEDIUM: List[int] = find_pam_sites(MEDIUM_SEQUENCE)
 
-_TRUE_PAM_SITES_MEDIUM: List[int] = [
-    s for s in find_pam_sites(MEDIUM_SEQUENCE) if s >= 0
-]
-
-# Closest upstream PAM site to the mutation (must be ≤20 nt upstream so
-# a guide can span it)
-_BEST_PAM_MEDIUM: int = max(
-    (p for p in _TRUE_PAM_SITES_MEDIUM if 0 < MUTATION_POSITION - p <= 22),
-    default=_TRUE_PAM_SITES_MEDIUM[0] if _TRUE_PAM_SITES_MEDIUM else 0,
-)
+_BEST_PAM_MEDIUM: int = min(
+    _TRUE_PAM_SITES_MEDIUM,
+    key=lambda p: abs(TARGET_POSITION - p),
+) if _TRUE_PAM_SITES_MEDIUM else 0
 
 _TRUE_OFFTARGET_COUNTS: List[int] = [
     len(find_offtargets(g, GENOME_EXCERPT)) for g in CANDIDATE_GUIDES
 ]
 
-_TRUE_BEST_GUIDE_INDEX: int = _TRUE_OFFTARGET_COUNTS.index(
-    min(_TRUE_OFFTARGET_COUNTS)
-)
+_TRUE_BEST_GUIDE_INDEX: int = _TRUE_OFFTARGET_COUNTS.index(min(_TRUE_OFFTARGET_COUNTS))
 
-# Safety ranking: sorted by off-target count ascending (safest first)
 _TRUE_SAFETY_RANKING: List[int] = sorted(
     range(3), key=lambda i: _TRUE_OFFTARGET_COUNTS[i]
 )
@@ -303,21 +257,21 @@ _TRUE_SAFETY_RANKING: List[int] = sorted(
 # Environment
 # ============================================================================
 
-class CRISPREnvironment(Environment):
+class ProteinBindingEnvironment(Environment):
     """
-    CRISPR Guide RNA Design Environment.
+    Protein Binding Site Design Environment.
 
-    Three tasks are supported (set CRISPR_TASK env var or pass task= to reset):
-      easy   – PAM site scanning
-      medium – Guide RNA design + on-target efficiency scoring
-      hard   – Off-target safety assessment + guide recommendation
+    Three tasks are supported (set PROTEIN_TASK env var or pass task= to reset):
+      easy   - Motif scanning
+      medium - Peptide design + binding-affinity scoring
+      hard   - Cross-binding safety assessment + peptide recommendation
     """
 
     SUPPORTS_CONCURRENT_SESSIONS = True
 
     def __init__(self) -> None:
-        super().__init__(rubric=CRISPRGrader())
-        self._state = CRISPRState()
+        super().__init__(rubric=ProteinGrader())
+        self._state = ProteinState()
 
     # ------------------------------------------------------------------ reset
     def reset(
@@ -326,14 +280,16 @@ class CRISPREnvironment(Environment):
         episode_id: Optional[str] = None,
         task: Optional[str] = None,
         **kwargs: Any,
-    ) -> CRISPRObservation:
+    ) -> ProteinObservation:
+        del seed, kwargs
         import os
 
-        self._reset_rubric()   # reset grader state for new episode
+        self._reset_rubric()
 
         task_name = (
             task
-            or os.getenv("CRISPR_TASK", "easy")
+            or os.getenv("PROTEIN_TASK")
+            or "easy"
         ).lower()
         if task_name not in ("easy", "medium", "hard"):
             task_name = "easy"
@@ -341,126 +297,131 @@ class CRISPREnvironment(Environment):
         eid = episode_id or str(uuid.uuid4())
 
         if task_name == "easy":
-            self._state = CRISPRState(
+            self._state = ProteinState(
                 episode_id=eid,
                 step_count=0,
                 task_name="easy",
                 sequence=EASY_SEQUENCE,
+                protein_sequence=EASY_SEQUENCE,
                 true_pam_sites=_TRUE_PAM_SITES_EASY,
+                true_motif_positions=_TRUE_PAM_SITES_EASY,
             )
-            return CRISPRObservation(
+            return ProteinObservation(
                 done=False,
                 reward=None,
                 task="easy",
                 sequence=EASY_SEQUENCE,
+                protein_sequence=EASY_SEQUENCE,
                 message=(
-                    "TASK (easy): Find all NGG PAM sites on the forward strand "
-                    "of the sequence below.\n"
-                    "Submit your answer with action_type='scan_sequence' and a "
-                    "'pam_positions' list containing the 0-based index of each "
-                    "N in the NGG triplet.\n\n"
-                    f"Sequence ({len(EASY_SEQUENCE)} bp):\n{EASY_SEQUENCE}"
+                    "TASK (easy): Find all motif positions in the protein sequence.\n"
+                    "Motif rules: KXXL, RGG, KKXX (X = any amino acid).\n"
+                    "Submit with action_type='scan_sequence' and 'pam_positions' as "
+                    "the 0-based motif start indices.\n\n"
+                    f"Protein sequence ({len(EASY_SEQUENCE)} aa):\n{EASY_SEQUENCE}"
                 ),
             )
 
-        elif task_name == "medium":
-            self._state = CRISPRState(
+        if task_name == "medium":
+            self._state = ProteinState(
                 episode_id=eid,
                 step_count=0,
                 task_name="medium",
                 sequence=MEDIUM_SEQUENCE,
+                protein_sequence=MEDIUM_SEQUENCE,
                 true_pam_sites=_TRUE_PAM_SITES_MEDIUM,
-                mutation_position=MUTATION_POSITION,
+                true_motif_positions=_TRUE_PAM_SITES_MEDIUM,
+                mutation_position=TARGET_POSITION,
                 best_pam_position=_BEST_PAM_MEDIUM,
             )
-            return CRISPRObservation(
+            return ProteinObservation(
                 done=False,
                 reward=None,
                 task="medium",
                 sequence=MEDIUM_SEQUENCE,
-                mutation_position=MUTATION_POSITION,
+                protein_sequence=MEDIUM_SEQUENCE,
+                mutation_position=TARGET_POSITION,
                 mutation_info=(
-                    f"Pathogenic C→T mutation at position {MUTATION_POSITION}. "
-                    "Design a guide RNA to direct Cas9 to cut near this site."
+                    f"Target binding region centered near residue {TARGET_POSITION}. "
+                    "Design a peptide near a valid motif."
                 ),
                 message=(
-                    "TASK (medium): Design a 20-nt guide RNA to target the "
-                    f"pathogenic mutation at position {MUTATION_POSITION}.\n\n"
+                    "TASK (medium): Design an 8-15 aa peptide near the target region "
+                    f"around residue {TARGET_POSITION}.\n\n"
                     "Steps:\n"
-                    "  1. Call action_type='design_guide' with 'position' set to "
-                    "     a valid NGG PAM position upstream of the mutation.\n"
-                    "     The environment will return the 20-nt guide sequence.\n"
-                    "  2. Call action_type='score_ontarget' with the returned "
-                    "     'guide' sequence to get the efficiency score.\n\n"
-                    f"Sequence ({len(MEDIUM_SEQUENCE)} bp):\n{MEDIUM_SEQUENCE}\n\n"
-                    f"Mutation info: C→T at position {MUTATION_POSITION}."
+                    "  1. Call action_type='design_guide' with 'position' set to a "
+                    "valid motif start position.\n"
+                    "  2. Call action_type='score_ontarget' with the returned peptide "
+                    "(using legacy key 'guide') to get binding affinity.\n\n"
+                    f"Protein sequence ({len(MEDIUM_SEQUENCE)} aa):\n{MEDIUM_SEQUENCE}"
                 ),
             )
 
-        else:  # hard
-            self._state = CRISPRState(
-                episode_id=eid,
-                step_count=0,
-                task_name="hard",
-                sequence=MEDIUM_SEQUENCE,  # same gene region
-                candidate_guides=CANDIDATE_GUIDES,
-                genome_excerpt=GENOME_EXCERPT,
-                true_offtarget_counts=_TRUE_OFFTARGET_COUNTS,
-                true_best_guide_index=_TRUE_BEST_GUIDE_INDEX,
-                checked_guides={},
-            )
-            return CRISPRObservation(
-                done=False,
-                reward=None,
-                task="hard",
-                sequence=MEDIUM_SEQUENCE,
-                candidate_guides=CANDIDATE_GUIDES,
-                genome_excerpt=GENOME_EXCERPT,
-                checked_so_far={},
-                message=(
-                    "TASK (hard): Assess off-target binding risk for the 3 "
-                    "candidate guides below against the provided genome excerpt, "
-                    "then recommend the safest guide.\n\n"
-                    "Steps:\n"
-                    "  1. For each guide (index 0, 1, 2), call "
-                    "     action_type='check_offtarget' with 'guide_index'.\n"
-                    "  2. After checking all 3, call action_type='select_best' "
-                    "     with 'ranking' (list of indices safest→most dangerous) "
-                    "     and 'selected_guide_index' (the safest guide).\n\n"
-                    "Candidate guides:\n"
-                    + "\n".join(
-                        f"  [{i}] {g}" for i, g in enumerate(CANDIDATE_GUIDES)
-                    )
-                    + f"\n\nGenome excerpt ({len(GENOME_EXCERPT)} bp) provided "
-                    "in 'genome_excerpt' field."
-                ),
-            )
+        self._state = ProteinState(
+            episode_id=eid,
+            step_count=0,
+            task_name="hard",
+            sequence=MEDIUM_SEQUENCE,
+            protein_sequence=MEDIUM_SEQUENCE,
+            candidate_guides=CANDIDATE_GUIDES,
+            candidate_peptides=CANDIDATE_GUIDES,
+            genome_excerpt=GENOME_EXCERPT,
+            protein_context=GENOME_EXCERPT,
+            true_offtarget_counts=_TRUE_OFFTARGET_COUNTS,
+            true_best_guide_index=_TRUE_BEST_GUIDE_INDEX,
+            checked_guides={},
+        )
+        return ProteinObservation(
+            done=False,
+            reward=None,
+            task="hard",
+            sequence=MEDIUM_SEQUENCE,
+            protein_sequence=MEDIUM_SEQUENCE,
+            candidate_guides=CANDIDATE_GUIDES,
+            candidate_peptides=CANDIDATE_GUIDES,
+            genome_excerpt=GENOME_EXCERPT,
+            protein_context=GENOME_EXCERPT,
+            checked_so_far={},
+            message=(
+                "TASK (hard): Assess cross-binding risk for 3 candidate peptides "
+                "against the provided protein context, then recommend the safest.\n\n"
+                "Steps:\n"
+                "  1. For each candidate (index 0, 1, 2), call "
+                "action_type='check_offtarget' with 'guide_index'.\n"
+                "  2. After checking all 3, call action_type='select_best' with "
+                "'ranking' (indices safest->most risky) and 'selected_guide_index'.\n\n"
+                "Candidate peptides:\n"
+                + "\n".join(f"  [{i}] {g}" for i, g in enumerate(CANDIDATE_GUIDES))
+                + f"\n\nProtein context ({len(GENOME_EXCERPT)} aa) is in "
+                "'genome_excerpt' for API compatibility."
+            ),
+        )
 
     # ------------------------------------------------------------------- step
     def step(
         self,
-        action: CRISPRAction,
+        action: ProteinAction,
         timeout_s: Optional[float] = None,
         **kwargs: Any,
-    ) -> CRISPRObservation:
+    ) -> ProteinObservation:
+        del timeout_s, kwargs
         self._state.step_count += 1
         task = self._state.task_name
 
         if task == "easy":
             return self._step_easy(action)
-        elif task == "medium":
+        if task == "medium":
             return self._step_medium(action)
-        else:
-            return self._step_hard(action)
+        return self._step_hard(action)
 
     # --------------------------------------------------------- easy task step
-    def _step_easy(self, action: CRISPRAction) -> CRISPRObservation:
+    def _step_easy(self, action: ProteinAction) -> ProteinObservation:
         if action.action_type != "scan_sequence":
-            return CRISPRObservation(
+            return ProteinObservation(
                 done=False,
                 reward=0.0,
                 task="easy",
                 sequence=self._state.sequence,
+                protein_sequence=self._state.protein_sequence,
                 message=(
                     f"Invalid action '{action.action_type}' for easy task. "
                     "Use action_type='scan_sequence'."
@@ -472,231 +433,272 @@ class CRISPREnvironment(Environment):
 
         correct = predicted & true_set
         recall = len(correct) / len(true_set) if true_set else 1.0
-        # Small penalty for false positives to discourage guessing everything
         fp_penalty = max(0.0, (len(predicted - true_set) / max(len(true_set), 1)) * 0.1)
         raw = max(0.0, recall - fp_penalty)
-        # Clamp to (0.001, 0.999) — validator requires strictly open interval
         reward = round(_clamp(raw), 4)
 
         self._state.cumulative_reward += reward
 
-        return CRISPRObservation(
+        return ProteinObservation(
             done=True,
             reward=reward,
             task="easy",
             sequence=self._state.sequence,
+            protein_sequence=self._state.protein_sequence,
             message=(
-                f"Found {len(correct)}/{len(true_set)} PAM sites correctly. "
+                f"Found {len(correct)}/{len(true_set)} motif sites correctly. "
                 f"False positives: {len(predicted - true_set)}. "
                 f"Reward: {reward:.4f}\n"
-                f"True PAM sites: {sorted(true_set)}\n"
-                f"Your answer:    {sorted(predicted)}"
+                f"True motif sites: {sorted(true_set)}\n"
+                f"Your answer:      {sorted(predicted)}"
             ),
         )
 
     # ------------------------------------------------------- medium task step
-    def _step_medium(self, action: CRISPRAction) -> CRISPRObservation:
+    def _step_medium(self, action: ProteinAction) -> ProteinObservation:
         atype = action.action_type
 
         # ---- design_guide ----
         if atype == "design_guide":
             pos = action.position
             if pos is None:
-                return CRISPRObservation(
-                    done=False, reward=0.0, task="medium",
+                return ProteinObservation(
+                    done=False,
+                    reward=0.0,
+                    task="medium",
                     sequence=self._state.sequence,
+                    protein_sequence=self._state.protein_sequence,
                     mutation_position=self._state.mutation_position,
                     message="design_guide requires a 'position' integer.",
                 )
 
-            # Valid PAM nearby?
-            true_pams = set(self._state.true_pam_sites)
+            true_motifs = set(self._state.true_pam_sites)
             dist = abs(self._state.mutation_position - pos)
-            valid_pam = pos in true_pams
-            near_mutation = dist <= 25
+            valid_motif = pos in true_motifs
+            near_target = dist <= 25
 
-            guide = extract_guide(self._state.sequence, pos)
+            peptide = extract_guide(self._state.sequence, pos)
             reward = 0.0
-            if valid_pam and near_mutation and guide:
+            if valid_motif and near_target and peptide:
                 reward = 0.4
-                self._state.designed_guide = guide
+                self._state.designed_guide = peptide
+                self._state.designed_peptide = peptide
                 msg = (
-                    f"Valid PAM at position {pos} (distance {dist} bp from mutation). "
-                    f"Extracted guide: {guide}\n"
-                    f"Now call score_ontarget with this guide."
+                    f"Valid motif at position {pos} (distance {dist} aa from target). "
+                    f"Designed peptide: {peptide}\n"
+                    "Now call score_ontarget with this peptide."
                 )
             else:
                 reasons = []
-                if not valid_pam:
-                    reasons.append(f"position {pos} is not a valid NGG PAM site")
-                if not near_mutation:
-                    reasons.append(f"too far from mutation (dist={dist}, max=25)")
-                if not guide:
-                    reasons.append("could not extract 20-nt protospacer (too close to edge)")
+                if not valid_motif:
+                    reasons.append(f"position {pos} is not a valid motif site")
+                if not near_target:
+                    reasons.append(f"too far from target region (dist={dist}, max=25)")
+                if not peptide:
+                    reasons.append("could not extract peptide segment safely")
                 msg = "Invalid design_guide: " + "; ".join(reasons) + "."
 
             self._state.cumulative_reward += reward
-            done = False  # Still need to score
-            return CRISPRObservation(
-                done=done, reward=reward, task="medium",
+            return ProteinObservation(
+                done=False,
+                reward=reward,
+                task="medium",
                 sequence=self._state.sequence,
+                protein_sequence=self._state.protein_sequence,
                 mutation_position=self._state.mutation_position,
-                returned_guide=guide if (valid_pam and near_mutation) else None,
+                returned_guide=peptide if (valid_motif and near_target) else None,
+                returned_peptide=peptide if (valid_motif and near_target) else None,
                 message=msg,
             )
 
         # ---- score_ontarget ----
-        elif atype == "score_ontarget":
-            guide_seq = (action.guide or "").upper().strip()
-            if not guide_seq:
-                return CRISPRObservation(
-                    done=False, reward=0.0, task="medium",
+        if atype == "score_ontarget":
+            peptide_seq = ((action.guide or action.peptide) or "").upper().strip()
+            if not peptide_seq:
+                return ProteinObservation(
+                    done=False,
+                    reward=0.0,
+                    task="medium",
                     sequence=self._state.sequence,
-                    message="score_ontarget requires a 'guide' string.",
+                    protein_sequence=self._state.protein_sequence,
+                    message="score_ontarget requires a peptide string in 'guide' or 'peptide'.",
                 )
 
-            eff = compute_efficiency_score(guide_seq)
-            # Clamp to (0.001, 0.999) — validator requires strictly open interval
-            reward = round(_clamp(0.6 * eff), 4)
-            self._state.ontarget_score = eff
+            affinity = compute_efficiency_score(peptide_seq)
+            reward = round(_clamp(0.6 * affinity), 4)
+            self._state.ontarget_score = affinity
+            self._state.binding_affinity_score = affinity
             self._state.cumulative_reward += reward
 
-            return CRISPRObservation(
-                done=True, reward=reward, task="medium",
+            return ProteinObservation(
+                done=True,
+                reward=reward,
+                task="medium",
                 sequence=self._state.sequence,
+                protein_sequence=self._state.protein_sequence,
                 mutation_position=self._state.mutation_position,
-                returned_guide=guide_seq,
-                efficiency_score=eff,
+                returned_guide=peptide_seq,
+                returned_peptide=peptide_seq,
+                efficiency_score=affinity,
+                binding_affinity_score=affinity,
                 message=(
-                    f"On-target efficiency score: {eff:.4f}  "
-                    f"(Doench Rule Set 2 simplified)\n"
-                    f"Step reward: {reward:.4f} (= 0.6 × {eff:.4f})\n"
+                    f"Binding affinity score: {affinity:.4f}\n"
+                    f"Step reward: {reward:.4f} (= 0.6 x {affinity:.4f})\n"
                     f"Cumulative reward: {self._state.cumulative_reward:.4f}"
                 ),
             )
 
-        else:
-            return CRISPRObservation(
-                done=False, reward=0.0, task="medium",
-                sequence=self._state.sequence,
-                message=(
-                    f"Invalid action '{atype}' for medium task. "
-                    "Use 'design_guide' then 'score_ontarget'."
-                ),
-            )
+        return ProteinObservation(
+            done=False,
+            reward=0.0,
+            task="medium",
+            sequence=self._state.sequence,
+            protein_sequence=self._state.protein_sequence,
+            message=(
+                f"Invalid action '{atype}' for medium task. "
+                "Use 'design_guide' then 'score_ontarget'."
+            ),
+        )
 
     # --------------------------------------------------------- hard task step
-    def _step_hard(self, action: CRISPRAction) -> CRISPRObservation:
+    def _step_hard(self, action: ProteinAction) -> ProteinObservation:
         atype = action.action_type
 
         # ---- check_offtarget ----
         if atype == "check_offtarget":
-            idx = action.guide_index
+            idx = action.guide_index if action.guide_index is not None else action.peptide_index
             if idx is None or idx not in (0, 1, 2):
-                return CRISPRObservation(
-                    done=False, reward=0.0, task="hard",
+                return ProteinObservation(
+                    done=False,
+                    reward=0.0,
+                    task="hard",
                     sequence=self._state.sequence,
+                    protein_sequence=self._state.protein_sequence,
                     candidate_guides=self._state.candidate_guides,
+                    candidate_peptides=self._state.candidate_peptides,
                     genome_excerpt=self._state.genome_excerpt,
+                    protein_context=self._state.protein_context,
                     checked_so_far=dict(self._state.checked_guides),
-                    message="check_offtarget requires 'guide_index' in {0, 1, 2}.",
+                    message="check_offtarget requires 'guide_index' (or 'peptide_index') in {0, 1, 2}.",
                 )
 
-            guide_seq = self._state.candidate_guides[idx]
-            hits = find_offtargets(guide_seq, self._state.genome_excerpt)
+            peptide_seq = self._state.candidate_guides[idx]
+            hits = find_offtargets(peptide_seq, self._state.genome_excerpt)
             count = len(hits)
 
-            # Store result; reward 0.1 for each guide checked (max 3 × 0.1 = 0.3)
             key = str(idx)
             first_time = key not in self._state.checked_guides
             self._state.checked_guides[key] = count
             reward = 0.1 if first_time else 0.0
             self._state.cumulative_reward += reward
 
-            return CRISPRObservation(
-                done=False, reward=reward, task="hard",
+            result_payload = {
+                "guide_index": idx,
+                "peptide_index": idx,
+                "guide_sequence": peptide_seq,
+                "peptide_sequence": peptide_seq,
+                "off_target_count": count,
+                "cross_binding_count": count,
+                "hits": hits[:5],
+                "total_hits": count,
+            }
+
+            return ProteinObservation(
+                done=False,
+                reward=reward,
+                task="hard",
                 sequence=self._state.sequence,
+                protein_sequence=self._state.protein_sequence,
                 candidate_guides=self._state.candidate_guides,
+                candidate_peptides=self._state.candidate_peptides,
                 genome_excerpt=self._state.genome_excerpt,
-                offtarget_result={
-                    "guide_index": idx,
-                    "guide_sequence": guide_seq,
-                    "off_target_count": count,
-                    "hits": hits[:5],          # first 5 hits shown
-                    "total_hits": count,
-                },
+                protein_context=self._state.protein_context,
+                offtarget_result=result_payload,
+                cross_binding_result=result_payload,
                 checked_so_far=dict(self._state.checked_guides),
                 message=(
-                    f"Guide [{idx}] ({guide_seq}): {count} off-target site(s) found.\n"
-                    f"Guides checked so far: {list(self._state.checked_guides.keys())}\n"
-                    + ("Check the remaining guides, then call select_best."
-                       if len(self._state.checked_guides) < 3
-                       else "All 3 guides checked. Now call select_best.")
+                    f"Peptide [{idx}] ({peptide_seq}): {count} cross-binding hit(s) found.\n"
+                    f"Candidates checked so far: {list(self._state.checked_guides.keys())}\n"
+                    + (
+                        "Check the remaining candidates, then call select_best."
+                        if len(self._state.checked_guides) < 3
+                        else "All 3 candidates checked. Now call select_best."
+                    )
                 ),
             )
 
         # ---- select_best ----
-        elif atype == "select_best":
+        if atype == "select_best":
             checked = self._state.checked_guides
             all_checked = len(checked) == 3
             ranking = action.ranking or []
-            sel_idx = action.selected_guide_index
+            sel_idx = (
+                action.selected_guide_index
+                if action.selected_guide_index is not None
+                else action.selected_peptide_index
+            )
 
             raw_reward = 0.0
-
-            # 0.3 for having called check_offtarget on all 3 guides
             if all_checked:
                 raw_reward += 0.3
-
-            # 0.4 for correct safety ranking
             if ranking and list(ranking) == _TRUE_SAFETY_RANKING:
                 raw_reward += 0.4
-
-            # 0.3 for selecting the correct safest guide
             if sel_idx == _TRUE_BEST_GUIDE_INDEX:
                 raw_reward += 0.3
 
-            # Clamp to (0.001, 0.999) — validator requires strictly open interval
             reward = round(_clamp(raw_reward), 4)
             self._state.cumulative_reward += reward
 
             true_counts = self._state.true_offtarget_counts
-            return CRISPRObservation(
-                done=True, reward=reward, task="hard",
+            return ProteinObservation(
+                done=True,
+                reward=reward,
+                task="hard",
                 sequence=self._state.sequence,
+                protein_sequence=self._state.protein_sequence,
                 candidate_guides=self._state.candidate_guides,
+                candidate_peptides=self._state.candidate_peptides,
                 checked_so_far=dict(checked),
                 message=(
-                    f"=== Hard Task Complete ===\n"
-                    f"True off-target counts: {true_counts}\n"
-                    f"True safety ranking (safest→dangerous): {_TRUE_SAFETY_RANKING}\n"
-                    f"True safest guide: [{_TRUE_BEST_GUIDE_INDEX}] "
+                    "=== Hard Task Complete ===\n"
+                    f"True cross-binding counts: {true_counts}\n"
+                    f"True safety ranking (safest->risky): {_TRUE_SAFETY_RANKING}\n"
+                    f"True safest peptide: [{_TRUE_BEST_GUIDE_INDEX}] "
                     f"{CANDIDATE_GUIDES[_TRUE_BEST_GUIDE_INDEX]}\n\n"
                     f"Your ranking:     {ranking}\n"
                     f"Your selection:   [{sel_idx}]\n\n"
-                    f"Step reward breakdown:\n"
-                    f"  All 3 checked:   {'✓ +0.3' if all_checked else '✗ +0.0'}\n"
-                    f"  Correct ranking: {'✓ +0.4' if list(ranking)==_TRUE_SAFETY_RANKING else '✗ +0.0'}\n"
-                    f"  Correct pick:    {'✓ +0.3' if sel_idx==_TRUE_BEST_GUIDE_INDEX else '✗ +0.0'}\n"
+                    "Step reward breakdown:\n"
+                    f"  All 3 checked:   {'+0.3' if all_checked else '+0.0'}\n"
+                    f"  Correct ranking: {'+0.4' if list(ranking)==_TRUE_SAFETY_RANKING else '+0.0'}\n"
+                    f"  Correct pick:    {'+0.3' if sel_idx==_TRUE_BEST_GUIDE_INDEX else '+0.0'}\n"
                     f"  Step reward:     {reward:.2f}\n"
                     f"  Cumulative:      {self._state.cumulative_reward:.4f}"
                 ),
             )
 
-        else:
-            return CRISPRObservation(
-                done=False, reward=0.0, task="hard",
-                sequence=self._state.sequence,
-                candidate_guides=self._state.candidate_guides,
-                genome_excerpt=self._state.genome_excerpt,
-                checked_so_far=dict(self._state.checked_guides),
-                message=(
-                    f"Invalid action '{atype}' for hard task. "
-                    "Use 'check_offtarget' (×3) then 'select_best'."
-                ),
-            )
+        return ProteinObservation(
+            done=False,
+            reward=0.0,
+            task="hard",
+            sequence=self._state.sequence,
+            protein_sequence=self._state.protein_sequence,
+            candidate_guides=self._state.candidate_guides,
+            candidate_peptides=self._state.candidate_peptides,
+            genome_excerpt=self._state.genome_excerpt,
+            protein_context=self._state.protein_context,
+            checked_so_far=dict(self._state.checked_guides),
+            message=(
+                f"Invalid action '{atype}' for hard task. "
+                "Use 'check_offtarget' (x3) then 'select_best'."
+            ),
+        )
 
     # ------------------------------------------------------------------ state
     @property
-    def state(self) -> CRISPRState:
+    def state(self) -> ProteinState:
         return self._state
+
+
+# Backward-compatible aliases
+CRISPRGrader = ProteinGrader
+CRISPREnvironment = ProteinBindingEnvironment

@@ -1,21 +1,21 @@
-name: crispr_env
+name: protein_binding_env
 version: "1.0.0"
 description: >
-  CRISPR Guide RNA Design Environment — a three-task benchmark for AI agents
-  that simulate computational biologist workflows: PAM site scanning,
-  guide RNA design with on-target efficiency scoring, and off-target safety
+  Protein Binding Site Design Environment - a three-task benchmark for AI
+  agents that simulate computational biologist workflows: motif scanning,
+  peptide design with binding-affinity scoring, and cross-binding safety
   assessment. All rewards are fully deterministic.
-author: VidhaanKhare16
+author: Iri Rawal
 tasks:
   - name: easy
-    description: "Find all NGG PAM sites in a 90-bp synthetic DNA sequence."
+    description: "Find motif sites in a synthetic protein sequence."
     max_steps: 1
     grader: deterministic
   - name: medium
-    description: "Design a 20-nt guide RNA near a pathogenic mutation and score efficiency."
+    description: "Design an 8-15 aa peptide near a target region and score binding affinity."
     max_steps: 3
     grader: deterministic
   - name: hard
-    description: "Assess off-target risk for 3 candidate guides and recommend the safest."
+    description: "Assess cross-binding risk for 3 candidate peptides and recommend the safest."
     max_steps: 5
     grader: deterministic

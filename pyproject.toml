@@ -3,18 +3,19 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.backends.legacy:build"
 
 [project]
-name = "crispr-env"
+name = "protein-binding-env"
 version = "1.0.0"
-description = "CRISPR Guide RNA Design Environment for OpenEnv hackathon"
+description = "Protein Binding Site Design Environment for OpenEnv hackathon"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
-authors = [{ name = "VidhaanKhare16" }]
+authors = [{ name = "Iri Rawal" }]
 dependencies = [
     "openenv-core>=0.2.2",
     "fastapi>=0.104.0",
     "uvicorn[standard]>=0.24.0",
     "pydantic>=2.0.0",
+    "openai>=1.0.0",
 ]
 
 [project.optional-dependencies]

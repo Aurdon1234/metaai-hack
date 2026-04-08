@@ -1,5 +1,5 @@
 """
-CRISPR Guide RNA Design Environment — Client
+Protein Binding Site Design Environment - Client
 =============================================
 WebSocket / HTTP client for interacting with the deployed environment.
 """
@@ -9,30 +9,30 @@ from typing import Any, Dict
 from openenv.core.env_client import EnvClient
 from openenv.core.client_types import StepResult
 
-from .models import CRISPRAction, CRISPRObservation, CRISPRState
+from models import ProteinAction, ProteinObservation, ProteinState
 
 
-class CRISPREnv(EnvClient[CRISPRAction, CRISPRObservation, CRISPRState]):
+class ProteinBindingEnv(EnvClient[ProteinAction, ProteinObservation, ProteinState]):
     """
-    Client for the CRISPR Guide RNA Design environment.
+    Client for the Protein Binding Site Design environment.
 
     Usage
     -----
-    with CRISPREnv(base_url="https://your-space.hf.space").sync() as env:
+    with ProteinBindingEnv(base_url="https://your-space.hf.space").sync() as env:
         obs = env.reset(task="easy")
-        result = env.step(CRISPRAction(
+        result = env.step(ProteinAction(
             action_type="scan_sequence",
             pam_positions=[6, 21, 30, 45]
         ))
         print(result.observation.message)
     """
 
-    def _step_payload(self, action: CRISPRAction) -> Dict[str, Any]:
+    def _step_payload(self, action: ProteinAction) -> Dict[str, Any]:
         return action.model_dump(exclude_none=True)
 
     def _parse_result(self, payload: Dict[str, Any]) -> StepResult:
         obs_data = payload.get("observation", {})
-        obs = CRISPRObservation(
+        obs = ProteinObservation(
             done=payload.get("done", False),
             reward=payload.get("reward"),
             task=obs_data.get("task", "easy"),
@@ -53,8 +53,8 @@ class CRISPREnv(EnvClient[CRISPRAction, CRISPRObservation, CRISPRState]):
             done=payload.get("done", False),
         )
 
-    def _parse_state(self, payload: Dict[str, Any]) -> CRISPRState:
-        return CRISPRState(
+    def _parse_state(self, payload: Dict[str, Any]) -> ProteinState:
+        return ProteinState(
             episode_id=payload.get("episode_id"),
             step_count=payload.get("step_count", 0),
             task_name=payload.get("task_name", "easy"),
@@ -71,3 +71,7 @@ class CRISPREnv(EnvClient[CRISPRAction, CRISPRObservation, CRISPRState]):
             checked_guides=payload.get("checked_guides", {}),
             cumulative_reward=payload.get("cumulative_reward", 0.0),
         )
+
+
+# Backward-compatible alias
+CRISPREnv = ProteinBindingEnv
