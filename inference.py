@@ -14,7 +14,7 @@ Optional:
 STDOUT FORMAT (required by validator):
     [START] task=<t> env=<e> model=<m>
     [STEP]  step=<n> action=<a> reward=<0.00> done=<true|false> error=<msg|null>
-    [END]   success=<true|false> steps=<n> rewards=<r1,r2,...>
+    [END]   success=<true|false> steps=<n> score=<0.000> rewards=<r1,r2,...>
 """
 
 import asyncio
@@ -71,9 +71,15 @@ def log_step(step: int, action: str, reward: float, done: bool,
 def log_end(success: bool, steps: int, rewards: List[float]) -> None:
     print(
         f"[END] success={str(success).lower()} steps={steps} "
+        f"score={_strict_open01(min(max(sum(rewards), 0.0), 1.0)):.3f} "
         f"rewards={','.join(f'{r:.2f}' for r in rewards)}",
         flush=True,
     )
+
+
+def _strict_open01(value: float, eps: float = 1e-3) -> float:
+    """Clamp to strict open interval (0,1) for validator compatibility."""
+    return max(eps, min(1.0 - eps, value))
 
 
 # ---------------------------------------------------------------------------
@@ -193,6 +199,8 @@ async def run_episode(task: str) -> None:
     history: List[dict] = []
     steps_taken: int = 0
     success: bool = False
+    score: float = 0.5
+    done: bool = False
     env = None
 
     log_start(task=task, env=BENCHMARK, model=MODEL_NAME)
@@ -244,7 +252,8 @@ async def run_episode(task: str) -> None:
             if done:
                 break
 
-        success = (sum(rewards) >= SUCCESS_SCORE_THRESHOLD) and done
+        score = _strict_open01(min(max(sum(rewards), 0.0), 1.0))
+        success = (score >= SUCCESS_SCORE_THRESHOLD) and done
 
     except Exception:
         success = False
@@ -255,6 +264,9 @@ async def run_episode(task: str) -> None:
                 await env.close()
             except Exception:
                 pass
+        # Ensure score remains valid even on partial/failed episodes.
+        score = _strict_open01(min(max(sum(rewards), 0.0), 1.0))
+        success = (score >= SUCCESS_SCORE_THRESHOLD) and done
         log_end(success=success, steps=steps_taken, rewards=rewards)
 
 
