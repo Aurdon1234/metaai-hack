@@ -418,7 +418,7 @@ class ProteinBindingEnvironment(Environment):
         if action.action_type != "scan_sequence":
             return ProteinObservation(
                 done=False,
-                reward=0.0,
+                reward=_clamp(0.0),
                 task="easy",
                 sequence=self._state.sequence,
                 protein_sequence=self._state.protein_sequence,
@@ -464,7 +464,7 @@ class ProteinBindingEnvironment(Environment):
             if pos is None:
                 return ProteinObservation(
                     done=False,
-                    reward=0.0,
+                    reward=_clamp(0.0),
                     task="medium",
                     sequence=self._state.sequence,
                     protein_sequence=self._state.protein_sequence,
@@ -478,7 +478,7 @@ class ProteinBindingEnvironment(Environment):
             near_target = dist <= 25
 
             peptide = extract_guide(self._state.sequence, pos)
-            reward = 0.0
+            reward = _clamp(0.0)
             if valid_motif and near_target and peptide:
                 # Keep medium-task cumulative reward safely < 1.0
                 reward = 0.39
@@ -518,7 +518,7 @@ class ProteinBindingEnvironment(Environment):
             if not peptide_seq:
                 return ProteinObservation(
                     done=False,
-                    reward=0.0,
+                    reward=_clamp(0.0),
                     task="medium",
                     sequence=self._state.sequence,
                     protein_sequence=self._state.protein_sequence,
@@ -551,7 +551,7 @@ class ProteinBindingEnvironment(Environment):
 
         return ProteinObservation(
             done=False,
-            reward=0.0,
+            reward=_clamp(0.0),
             task="medium",
             sequence=self._state.sequence,
             protein_sequence=self._state.protein_sequence,
@@ -571,7 +571,7 @@ class ProteinBindingEnvironment(Environment):
             if idx is None or idx not in (0, 1, 2):
                 return ProteinObservation(
                     done=False,
-                    reward=0.0,
+                    reward=_clamp(0.0),
                     task="hard",
                     sequence=self._state.sequence,
                     protein_sequence=self._state.protein_sequence,
@@ -590,7 +590,7 @@ class ProteinBindingEnvironment(Environment):
             key = str(idx)
             self._state.checked_guides[key] = count
             # Keep hard-task cumulative reward safely < 1.0
-            reward = 0.0
+            reward = _clamp(0.0)
             self._state.cumulative_reward += reward
 
             result_payload = {
@@ -679,7 +679,7 @@ class ProteinBindingEnvironment(Environment):
 
         return ProteinObservation(
             done=False,
-            reward=0.0,
+            reward=_clamp(0.0),
             task="hard",
             sequence=self._state.sequence,
             protein_sequence=self._state.protein_sequence,
