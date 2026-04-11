@@ -1,3 +1,5 @@
+spec_version: 1
+type: environment
 name: protein_binding_env
 version: "1.0.0"
 description: >
