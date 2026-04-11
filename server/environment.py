@@ -21,8 +21,8 @@ from models import ProteinAction, ProteinObservation, ProteinState
 # ============================================================================
 
 def _clamp(value: float) -> float:
-    """Clamp to strictly open interval (0, 1) as required by the validator."""
-    return max(0.001, min(0.999, float(value)))
+    """Clamp safely inside (0, 1) with 2-decimal logging in mind."""
+    return max(0.01, min(0.99, float(value)))
 
 
 class ProteinGrader(Rubric):
@@ -480,7 +480,8 @@ class ProteinBindingEnvironment(Environment):
             peptide = extract_guide(self._state.sequence, pos)
             reward = 0.0
             if valid_motif and near_target and peptide:
-                reward = 0.4
+                # Keep medium-task cumulative reward safely < 1.0
+                reward = 0.39
                 self._state.designed_guide = peptide
                 self._state.designed_peptide = peptide
                 msg = (
@@ -587,9 +588,9 @@ class ProteinBindingEnvironment(Environment):
             count = len(hits)
 
             key = str(idx)
-            first_time = key not in self._state.checked_guides
             self._state.checked_guides[key] = count
-            reward = 0.1 if first_time else 0.0
+            # Keep hard-task cumulative reward safely < 1.0
+            reward = 0.0
             self._state.cumulative_reward += reward
 
             result_payload = {
