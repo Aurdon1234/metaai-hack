@@ -1,6 +1,6 @@
 ---
 title: Protein Binding Site Design Environment
-emoji: "test_tube"
+emoji: "🧪"
 colorFrom: blue
 colorTo: green
 sdk: docker
