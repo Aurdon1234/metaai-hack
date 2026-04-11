@@ -1,25 +1,31 @@
 ---
 title: Protein Binding Site Design Environment
-emoji: "🧪"
+emoji: "test_tube"
 colorFrom: blue
 colorTo: green
 sdk: docker
 app_port: 8000
+base_path: /web
 pinned: false
+tags:
+  - openenv
+  - protein
+  - rl
+  - evaluation
 ---
 
 # Protein Binding Site Design Environment
 
-An AI agent benchmark that simulates a deterministic protein design workflow.
-The agent identifies binding motifs, designs peptide candidates, scores
-binding affinity, evaluates cross-binding risk, and selects the safest peptide.
+An OpenEnv environment for deterministic protein binding-site design tasks.
+Agents identify motifs in protein sequences, design peptides, score binding
+affinity, assess cross-binding risk, and select the safest candidate.
 
 ---
 
 ## Overview
 
-The agent receives a protein sequence and must solve three tasks of increasing
-complexity:
+This environment is designed for RL post-training and evaluation using a
+multi-step workflow with deterministic rewards.
 
 | Task | What the agent does | Max Score |
 |------|---------------------|-----------|
@@ -27,9 +33,10 @@ complexity:
 | **Medium** | Design an 8-15 aa peptide near a target region and score binding affinity | 1.0 |
 | **Hard** | Evaluate cross-binding risk for 3 candidate peptides, rank them, pick the safest | 1.0 |
 
-All scoring is fully deterministic: motif matching is rule-based, affinity is a
-fixed residue-property heuristic, and cross-binding is mismatch-based sequence
-similarity scanning.
+Scoring is fully deterministic:
+- Motif detection by fixed pattern matching
+- Binding affinity by residue-property heuristic
+- Cross-binding risk by mismatch-based sliding-window similarity
 
 ---
 
@@ -43,16 +50,69 @@ project-root/
 |-- openenv.yaml           # Submission manifest
 |-- pyproject.toml
 |-- requirements.txt
-`-- server/
-    |-- environment.py     # All task logic + scoring functions
-    |-- app.py             # FastAPI server
-    `-- Dockerfile
-inference.py               # LLM agent script (OpenAI-compatible)
+|-- server/
+|   |-- environment.py     # Task logic + deterministic scoring
+|   |-- app.py             # FastAPI/OpenEnv server app
+|   `-- Dockerfile
+|-- Dockerfile             # Root Dockerfile for HF Space deployment
+|-- app.py                 # Root app entrypoint (imports server.app:app)
+`-- inference.py           # LLM agent script (OpenAI-compatible)
 ```
 
 ---
 
-## Available Actions (Unchanged API)
+## Quick Start
+
+The simplest client usage:
+
+```python
+from client import ProteinBindingEnv
+from models import ProteinAction
+
+with ProteinBindingEnv(base_url="http://127.0.0.1:8000").sync() as env:
+    reset_result = env.reset(task="easy")
+    print(reset_result.observation.message)
+
+    step_result = env.step(
+        ProteinAction(action_type="scan_sequence", pam_positions=[5, 17, 31])
+    )
+    print(step_result.reward, step_result.done)
+```
+
+---
+
+## Build Docker Image
+
+```bash
+docker build -t protein-binding-env -f Dockerfile .
+```
+
+---
+
+## Deploy to Hugging Face Spaces
+
+From the environment root (where `openenv.yaml` lives):
+
+```bash
+openenv push
+```
+
+Optional:
+
+```bash
+openenv push --repo-id irirawal/metaai-hack
+openenv push --private
+```
+
+Typical endpoints after deploy:
+- Web UI: `/web`
+- API docs: `/docs`
+- Health: `/health`
+- WebSocket: `/ws`
+
+---
+
+## Actions (API Surface)
 
 ```text
 scan_sequence(pam_positions)      -> submit motif start positions
@@ -62,8 +122,27 @@ check_offtarget(guide_index)      -> cross-binding hit count in protein context
 select_best(ranking, selected)    -> final safety ranking + recommendation
 ```
 
-Note: action keys are intentionally preserved for compatibility (`guide`,
-`guide_index`, etc.), but semantically they represent peptides.
+Compatibility notes:
+- Legacy keys (`guide`, `guide_index`) are still accepted
+- Canonical semantics are peptide-based (`peptide`, `peptide_index`)
+
+---
+
+## Observation Surface
+
+Common fields:
+- `task`, `sequence`, `protein_sequence`, `message`
+
+Medium-task fields:
+- `mutation_position`, `mutation_info`
+- `returned_guide` (legacy), `returned_peptide`
+- `efficiency_score` (legacy), `binding_affinity_score`
+
+Hard-task fields:
+- `candidate_guides` (legacy), `candidate_peptides`
+- `genome_excerpt` (legacy), `protein_context`
+- `offtarget_result` (legacy), `cross_binding_result`
+- `checked_so_far`
 
 ---
 
@@ -88,7 +167,7 @@ reward = 0.3 (all 3 candidates checked)
 
 ---
 
-## Deterministic Scoring Rules
+## Deterministic Scoring Logic
 
 ### Motif Scan (`scan_sequence`)
 - `KXXL`
@@ -96,28 +175,28 @@ reward = 0.3 (all 3 candidates checked)
 - `KKXX`
 
 ### Binding Affinity (`score_ontarget`)
-- `+0.3` if peptide contains any hydrophobic residue: `L, I, V, F`
-- `+0.3` if peptide contains any charged residue: `K, R, D, E`
+- `+0.3` if peptide contains hydrophobic residue: `L, I, V, F`
+- `+0.3` if peptide contains charged residue: `K, R, D, E`
 - `+0.4 * (unique_residues / peptide_length)` diversity term
 - Final score clamped to `[0, 1]`
 
 ### Cross-Binding (`check_offtarget`)
-- Slide window across the provided protein context
+- Slide window across protein context
 - Count windows with `<= 2` mismatches vs candidate peptide
-- More similar windows means higher cross-binding risk
+- More similar windows means higher risk
 
 ---
 
-## Running Locally
+## Run Locally (Server + Inference)
 
 ```bash
 # Install dependencies
-pip install openenv-core fastapi uvicorn pydantic
+pip install -r requirements.txt
 
-# Start the environment server
+# Start server
 uvicorn server.app:app --host 0.0.0.0 --port 8000 --reload
 
-# Run the agent (in a separate terminal)
+# In another terminal, run inference
 export HF_TOKEN=your_huggingface_token
 export API_BASE_URL=https://router.huggingface.co/v1
 export MODEL_NAME=Qwen/Qwen2.5-72B-Instruct
@@ -134,23 +213,20 @@ python inference.py
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `HF_TOKEN` | Yes | Hugging Face API token |
-| `API_BASE_URL` | Yes | LLM endpoint (default: HF Router) |
-| `MODEL_NAME` | Yes | Model identifier |
-| `PROTEIN_TASK` | No | Task to run: `easy`, `medium`, `hard` (default: `easy`) |
-| `PROTEIN_ENV_URL` | No | Environment server URL (default: `http://localhost:8000`) |
+| `API_BASE_URL` | Yes | LLM endpoint (default included in `inference.py`) |
+| `MODEL_NAME` | Yes | Model identifier (default included in `inference.py`) |
+| `PROTEIN_TASK` | No | Task to run: `easy`, `medium`, `hard` (default: `all`) |
+| `PROTEIN_ENV_URL` | No | Environment server URL (default: local/space fallback) |
 | `LOCAL_IMAGE_NAME` | No | Docker image name if using `from_docker_image()` |
 
 ---
 
-## Docker
+## Validation Notes
 
-```bash
-# Build
-docker build -t protein-binding-env -f server/Dockerfile .
-
-# Run
-docker run -p 8000:8000 protein-binding-env
-```
+- `inference.py` is in project root
+- OpenAI client is used for LLM calls
+- Required logs emitted: `[START]`, `[STEP]`, `[END]`
+- Deterministic reward pipeline across tasks
 
 ---
 
