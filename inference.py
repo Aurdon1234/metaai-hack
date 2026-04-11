@@ -14,7 +14,7 @@ Optional:
 STDOUT FORMAT (required by validator):
     [START] task=<t> env=<e> model=<m>
     [STEP]  step=<n> action=<a> reward=<0.00> done=<true|false> error=<msg|null>
-    [END]   success=<true|false> steps=<n> score=<0.000> rewards=<r1,r2,...>
+    [END]   success=<true|false> steps=<n> rewards=<r1,r2,...>
 """
 
 import asyncio
@@ -41,7 +41,7 @@ from models import ProteinAction        # noqa: E402
 # Config (variable names match the hackathon sample script exactly)
 # ---------------------------------------------------------------------------
 IMAGE_NAME = os.getenv("IMAGE_NAME") or os.getenv("LOCAL_IMAGE_NAME")
-API_KEY = os.getenv("HF_TOKEN") or os.getenv("API_KEY")
+API_KEY = os.getenv("HF_TOKEN")
 API_BASE_URL = os.getenv("API_BASE_URL", "https://router.huggingface.co/v1")
 MODEL_NAME = os.getenv("MODEL_NAME", "Qwen/Qwen2.5-72B-Instruct")
 TASK_NAME = os.getenv("PROTEIN_TASK", "all")
@@ -68,11 +68,10 @@ def log_step(step: int, action: str, reward: float, done: bool,
     )
 
 
-def log_end(success: bool, steps: int, score: float,
-            rewards: List[float]) -> None:
+def log_end(success: bool, steps: int, rewards: List[float]) -> None:
     print(
         f"[END] success={str(success).lower()} steps={steps} "
-        f"score={score:.3f} rewards={','.join(f'{r:.2f}' for r in rewards)}",
+        f"rewards={','.join(f'{r:.2f}' for r in rewards)}",
         flush=True,
     )
 
@@ -181,8 +180,7 @@ def get_llm_action(client: OpenAI, system: str, history: List[dict],
             stream=False,
         )
         return (resp.choices[0].message.content or "").strip()
-    except Exception as exc:
-        print(f"[DEBUG] LLM error: {exc}", flush=True)
+    except Exception:
         return ""
 
 
@@ -194,7 +192,6 @@ async def run_episode(task: str) -> None:
     rewards: List[float] = []
     history: List[dict] = []
     steps_taken: int = 0
-    score: float = 0.0
     success: bool = False
     env = None
 
@@ -224,18 +221,16 @@ async def run_episode(task: str) -> None:
 
             raw = get_llm_action(llm, sys_prompt, history, obs_message)
             action = parse_action(raw)
-            err_msg = None
 
             if action is None:
-                err_msg = f"parse_error:{raw[:40]!r}"
                 action = fallback_action(task, step)
-                print(f"[DEBUG] fallback at step {step}: {action.action_type}", flush=True)
 
             action_str = json.dumps(action.model_dump(exclude_none=True))
 
             result = await env.step(action)
             reward = result.reward or 0.0
             done = result.done
+            err_msg = getattr(result, "last_action_error", None)
             obs_message = result.observation.message
 
             rewards.append(reward)
@@ -249,20 +244,18 @@ async def run_episode(task: str) -> None:
             if done:
                 break
 
-        raw_score = sum(rewards)
-        score = max(0.001, min(0.999, raw_score))
-        success = score >= SUCCESS_SCORE_THRESHOLD
+        success = (sum(rewards) >= SUCCESS_SCORE_THRESHOLD) and done
 
-    except Exception as exc:
-        print(f"[DEBUG] Episode exception: {type(exc).__name__}: {exc}", flush=True)
+    except Exception:
+        success = False
 
     finally:
         if env is not None:
             try:
                 await env.close()
-            except Exception as e:
-                print(f"[DEBUG] env.close() error: {e}", flush=True)
-        log_end(success=success, steps=steps_taken, score=score, rewards=rewards)
+            except Exception:
+                pass
+        log_end(success=success, steps=steps_taken, rewards=rewards)
 
 
 # ---------------------------------------------------------------------------
@@ -279,13 +272,15 @@ async def run_all() -> None:
     for task in tasks:
         try:
             await run_episode(task)
-        except Exception as e:
-            print(f"[DEBUG] run_episode({task}) exception: {e}", flush=True)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
     try:
+        if not API_KEY:
+            raise ValueError("HF_TOKEN environment variable is required")
         asyncio.run(run_all())
-    except Exception as e:
-        print(f"[DEBUG] Top-level exception: {e}", flush=True)
+    except Exception:
+        pass
     sys.exit(0)
