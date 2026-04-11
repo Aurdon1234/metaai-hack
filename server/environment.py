@@ -647,7 +647,10 @@ class ProteinBindingEnvironment(Environment):
             if sel_idx == _TRUE_BEST_GUIDE_INDEX:
                 raw_reward += 0.3
 
-            reward = round(_clamp(raw_reward), 4)
+            # Keep the full hard-task cumulative score strictly within (0, 1):
+            # three check_offtarget calls contribute 0.01 each, so cap final
+            # select_best reward at 0.96 (0.03 + 0.96 = 0.99 max).
+            reward = round(max(0.01, min(0.96, raw_reward)), 4)
             self._state.cumulative_reward += reward
 
             true_counts = self._state.true_offtarget_counts
